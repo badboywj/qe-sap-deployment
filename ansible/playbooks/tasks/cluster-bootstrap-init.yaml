@@ -59,6 +59,58 @@
     crm_prop_fencing_timeout: "{{ 'fencing-timeout' if ansible_facts.packages['pacemaker'][0].version is version('3.0.2', '>=') else 'stonith-timeout' }}"
     crm_prop_fencing_action: "{{ 'fencing-action' if ansible_facts.packages['pacemaker'][0].version is version('3.0.2', '>=') else 'stonith-action' }}"
 
+# aws-cli-cmd >= 2.1.0 registers /usr/bin/aws as a flake-pilot bubblewrap
+# sandbox. The registration binds /home and /var only, but on SLE 16 /root
+# is a separate btrfs subvolume. The AWS CLI inside the sandbox therefore
+# cannot see /root/.aws uploaded by the playbook, and --clearenv drops the
+# AWS_* environment variables. Add a /etc/flakes/aws.d drop-in that binds
+# /root/.aws and passes the environment variables explicitly.
+- name: Work around the aws bubblewrap flake failures in pacemaker
+  when:
+    - ansible_facts['distribution_major_version'] == '16'
+    - ansible_facts.packages['aws-cli-cmd'] is defined
+    - ansible_facts.packages['flake-pilot-bubblewrap'] is defined
+    - cloud_platform_is_aws | default(false) | bool
+  block:
+    - name: Ensure /etc/flakes/aws.d drop-in directory exists
+      ansible.builtin.file:
+        path: /etc/flakes/aws.d
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Read the installed aws flake registration
+      ansible.builtin.slurp:
+        src: /usr/share/flakes/aws.yaml
+      register: aws_flake_registration
+
+    - name: Parse the installed aws flake registration
+      ansible.builtin.set_fact:
+        aws_flake_config: "{{ aws_flake_registration.content | b64decode | from_yaml }}"
+
+    - name: Configure the aws flake for Pacemaker
+      ansible.builtin.copy:
+        dest: /etc/flakes/aws.d/cluster.yaml
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          {{ {
+            'sandbox': aws_flake_config.sandbox | combine({
+              'runtime': (aws_flake_config.sandbox.runtime | default({}, true)) | combine({
+                'bubblewrap': (
+                  (aws_flake_config.sandbox.runtime.bubblewrap | default([], true)) + [
+                    '--ro-bind /root/.aws /root/.aws',
+                    '--setenv HOME /root',
+                    '--setenv AWS_CONFIG_FILE /root/.aws/config',
+                    '--setenv AWS_SHARED_CREDENTIALS_FILE /root/.aws/credentials'
+                  ]
+                )
+              })
+            })
+          } | to_nice_yaml(indent=2) }}
+
 # bsc#1284962: podman-pilot replaces an unset %HOME with the literal text "$HOME".
 # Pacemaker runs resource agents without HOME. Thus /usr/bin/aws (a flake on
 # SLE 16.1) fails in ocf:suse:aws-vpc-move-ip.
