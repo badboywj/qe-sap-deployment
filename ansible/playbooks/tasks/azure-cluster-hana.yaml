@@ -161,6 +161,7 @@
       AUTOMATED_REGISTER="false"
       meta
       priority="100"
+      migration-threshold="1"
   when:
     - is_primary
     - hana_resource | length == 0
